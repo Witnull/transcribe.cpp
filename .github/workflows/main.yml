@@ -1,0 +1,315 @@
+name: Build transcribe.cpp (Linux & Windows CUDA 13.4.3)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_architectures:
+        description: "Optional CMake CUDA architectures override (leave empty for ggml defaults)"
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-linux-cuda:
+    name: Linux x64 (CUDA 13.4.3)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install CUDA 13.4 (13.4.3 with nvml-dev) & build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wget gnupg cmake ninja-build ccache
+
+          . /etc/os-release
+          UBUNTU_VER="${VERSION_ID//./}"
+          wget -q "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu${UBUNTU_VER}/x86_64/cuda-keyring_1.1-1_all.deb"
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-13-4 \
+            cuda-cudart-dev-13-4 \
+            libcublas-dev-13-4 \
+            libcurand-dev-13-4 \
+            cuda-nvml-dev-13-4
+
+          echo "CUDA_DIR=/usr/local/cuda-13.4" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-13.4/bin" >> "$GITHUB_PATH"
+
+      - name: Verify nvcc and nvml.h
+        run: |
+          test -f "${CUDA_DIR}/include/nvml.h" || test -f "${CUDA_DIR}/targets/x86_64-linux/include/nvml.h"
+          "${CUDA_DIR}/bin/nvcc" --version
+
+      - name: Configure CMake
+        env:
+          CUDA_ARCHITECTURES: ${{ github.event.inputs.cuda_architectures }}
+        run: |
+          SRC_DIR="."
+          if [ -f "transcribe.cpp/CMakeLists.txt" ]; then
+            SRC_DIR="transcribe.cpp"
+          fi
+
+          ARCH_ARGS=()
+          if [ -n "$CUDA_ARCHITECTURES" ]; then
+            ARCH_ARGS+=("-DCMAKE_CUDA_ARCHITECTURES=$CUDA_ARCHITECTURES")
+          fi
+
+          cmake -S "$SRC_DIR" -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DTRANSCRIBE_CUDA=ON \
+            -DCUDAToolkit_ROOT="${CUDA_DIR}" \
+            -DCMAKE_CUDA_COMPILER="${CUDA_DIR}/bin/nvcc" \
+            "${ARCH_ARGS[@]}" \
+            -DTRANSCRIBE_BUILD_TESTS=OFF \
+            -DTRANSCRIBE_BUILD_TOOLS=ON \
+            -DTRANSCRIBE_BUILD_EXAMPLES=ON
+
+      - name: Build
+        run: cmake --build build --config Release -j "$(nproc)"
+
+      - name: Package Linux binaries
+        run: |
+          mkdir -p dist
+          cp -a build/bin/* dist/
+          if [ -d "build/lib" ]; then
+            cp -a build/lib/*.so* dist/ 2>/dev/null || true
+          fi
+
+          CUDA_LIB="${CUDA_DIR}/targets/x86_64-linux/lib"
+          [ -d "$CUDA_LIB" ] || CUDA_LIB="${CUDA_DIR}/lib64"
+          cp -a \
+            "${CUDA_LIB}"/libcudart.so* \
+            "${CUDA_LIB}"/libcublas.so* \
+            "${CUDA_LIB}"/libcublasLt.so* \
+            dist/
+
+          tar -czvf transcribe-linux-x64-cuda13.4.3.tar.gz -C dist .
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: transcribe-linux-x64-cuda13.4.3
+          path: transcribe-linux-x64-cuda13.4.3.tar.gz
+          if-no-files-found: error
+
+  build-windows-cuda:
+    name: Windows x64 (CUDA 13.4.3)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is available
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          ninja --version
+
+      - name: Install CUDA 13.4.3 archives from NVIDIA redist
+        run: |
+          $baseUrl  = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $manifest = $null
+          $resolved = $null
+
+          foreach ($ver in @("13.4.3", "13.4.2", "13.4.1", "13.4.0")) {
+            try {
+              $manifest = Invoke-RestMethod -Uri "$baseUrl/redistrib_${ver}.json" -ErrorAction Stop
+              $resolved = $ver
+              break
+            } catch {
+              continue
+            }
+          }
+          if (-not $manifest) { throw "Could not fetch any CUDA 13.4.x redistrib manifest from NVIDIA." }
+          Write-Host "Using NVIDIA redist manifest version: $resolved"
+
+          $cudaRoot = "C:\cuda"
+          $tmpDir   = Join-Path $env:TEMP "cuda-redist"
+          New-Item -ItemType Directory -Force -Path $cudaRoot, $tmpDir | Out-Null
+
+          $components = @(
+            "cuda_nvcc",
+            "libnvvm",
+            "cuda_crt",
+            "cuda_cudart",
+            "cccl",
+            "cuda_cccl",
+            "libcublas",
+            "libcurand",
+            "cuda_nvml_dev"
+          )
+
+          foreach ($comp in $components) {
+            $prop = $manifest.PSObject.Properties[$comp]
+            $relPath = if ($prop -and $prop.Value.'windows-x86_64') {
+              $prop.Value.'windows-x86_64'.relative_path
+            } else {
+              $null
+            }
+
+            if (-not $relPath) {
+              Write-Host "Skipping $comp (bundled or absent in windows-x86_64 manifest $resolved)"
+              continue
+            }
+
+            Write-Host "Downloading $comp -> $relPath"
+            $zipFile = Join-Path $tmpDir "$comp.zip"
+            $extDir  = Join-Path $tmpDir $comp
+            New-Item -ItemType Directory -Force -Path $extDir | Out-Null
+
+            curl.exe -fsSL --retry 3 -o $zipFile "$baseUrl/$relPath"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $baseUrl/$relPath" }
+
+            tar.exe -xf $zipFile -C $extDir
+            if ($LASTEXITCODE -ne 0) { throw "Failed to extract $zipFile" }
+
+            $topDirs  = @(Get-ChildItem -Path $extDir -Directory)
+            $topFiles = @(Get-ChildItem -Path $extDir -File)
+            if ($topDirs.Count -eq 1 -and $topFiles.Count -eq 0) {
+              Copy-Item -Path "$($topDirs[0].FullName)\*" -Destination $cudaRoot -Recurse -Force
+            } else {
+              Copy-Item -Path "$extDir\*" -Destination $cudaRoot -Recurse -Force
+            }
+          }
+
+          # Mirror cicc.exe (files only) into both nvvm\bin and nvvm\bin\x64 so nvcc.profile resolves either way
+          $nvvmBin = Join-Path $cudaRoot "nvvm\bin"
+          $nvvmX64 = Join-Path $nvvmBin "x64"
+          $ciccFound = Get-ChildItem -Path $cudaRoot -Recurse -Filter "cicc.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ciccFound) { throw "cicc.exe not found anywhere under $cudaRoot" }
+
+          New-Item -ItemType Directory -Force -Path $nvvmBin, $nvvmX64 | Out-Null
+          if ($ciccFound.DirectoryName -ne $nvvmBin) {
+            Get-ChildItem -Path $ciccFound.DirectoryName -File | Copy-Item -Destination $nvvmBin -Force
+          }
+          if ($ciccFound.DirectoryName -ne $nvvmX64) {
+            Get-ChildItem -Path $ciccFound.DirectoryName -File | Copy-Item -Destination $nvvmX64 -Force
+          }
+
+          $nvcc = if (Test-Path "$cudaRoot\bin\x64\nvcc.exe") {
+            "$cudaRoot\bin\x64\nvcc.exe"
+          } else {
+            "$cudaRoot\bin\nvcc.exe"
+          }
+
+          # Verify required compiler binaries, CRT headers, NVVM bitcode, CCCL, and library headers
+          $requiredFiles = @(
+            $nvcc,
+            "$nvvmBin\cicc.exe",
+            "$cudaRoot\nvvm\libdevice\libdevice.10.bc",
+            "$cudaRoot\include\cuda_runtime.h",
+            "$cudaRoot\include\crt\host_defines.h",
+            "$cudaRoot\include\cublas_v2.h",
+            "$cudaRoot\include\curand.h",
+            "$cudaRoot\include\nvml.h"
+          )
+          foreach ($f in $requiredFiles) {
+            if (-not (Test-Path $f)) { throw "Required CUDA file missing after extraction: $f" }
+          }
+          if (-not ((Test-Path "$cudaRoot\include\cccl") -or (Test-Path "$cudaRoot\include\cub"))) {
+            throw "CCCL headers missing under $cudaRoot\include"
+          }
+
+          # Smoke-test device compilation before invoking CMake
+          $env:PATH = "$cudaRoot\bin\x64;$cudaRoot\bin;$nvvmX64;$nvvmBin;$env:PATH"
+          $testCu   = Join-Path $tmpDir "smoke.cu"
+          $testObj  = Join-Path $tmpDir "smoke.obj"
+          '__global__ void k() {}' | Set-Content -Path $testCu -Encoding Ascii
+          & $nvcc -c $testCu -o $testObj -allow-unsupported-compiler
+          if ($LASTEXITCODE -ne 0) { throw "nvcc smoke compilation failed with exit code $LASTEXITCODE" }
+
+          "CUDA_PATH=$cudaRoot" >> $env:GITHUB_ENV
+          "CUDA_ROOT=$($cudaRoot -replace '\\', '/')" >> $env:GITHUB_ENV
+          "NVCC_PATH=$($nvcc -replace '\\', '/')" >> $env:GITHUB_ENV
+          "$cudaRoot\bin\x64" >> $env:GITHUB_PATH
+          "$cudaRoot\bin" >> $env:GITHUB_PATH
+          "$nvvmX64" >> $env:GITHUB_PATH
+          "$nvvmBin" >> $env:GITHUB_PATH
+          & $nvcc --version
+
+      - name: Configure CMake
+        env:
+          CUDA_ARCHITECTURES: ${{ github.event.inputs.cuda_architectures }}
+        run: |
+          $srcDir = if (Test-Path "transcribe.cpp\CMakeLists.txt") { "transcribe.cpp" } else { "." }
+
+          $archArgs = @()
+          if ($env:CUDA_ARCHITECTURES) {
+            $archArgs += "-DCMAKE_CUDA_ARCHITECTURES=$($env:CUDA_ARCHITECTURES)"
+          }
+
+          cmake -S $srcDir -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_SHARED_LIBS=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_BACKEND_DL=ON `
+            -DGGML_CPU_ALL_VARIANTS=ON `
+            -DTRANSCRIBE_CUDA=ON `
+            -DCUDAToolkit_ROOT="$env:CUDA_ROOT" `
+            -DCMAKE_CUDA_COMPILER="$env:NVCC_PATH" `
+            -DCMAKE_CUDA_FLAGS="-allow-unsupported-compiler" `
+            @archArgs `
+            -DTRANSCRIBE_BUILD_TESTS=OFF `
+            -DTRANSCRIBE_BUILD_TOOLS=ON `
+            -DTRANSCRIBE_BUILD_EXAMPLES=ON
+
+      - name: Build
+        run: cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Package Windows binaries and CUDA 13.4 runtime DLLs
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "build\bin\*" -Destination "dist\" -Recurse -Force
+
+          $binDirs     = @("C:\cuda\bin\x64", "C:\cuda\bin")
+          $dllPrefixes = @("cudart64_", "cublas64_", "cublasLt64_", "curand64_")
+
+          foreach ($prefix in $dllPrefixes) {
+            $copied = $false
+            foreach ($dir in $binDirs) {
+              if (Test-Path $dir) {
+                $matches = @(Get-ChildItem -Path $dir -Filter "${prefix}*.dll" -ErrorAction SilentlyContinue)
+                if ($matches.Count -gt 0) {
+                  $matches | Copy-Item -Destination "dist\" -Force
+                  $copied = $true
+                }
+              }
+            }
+            if (-not $copied) {
+              throw "Required CUDA runtime DLL matching ${prefix}*.dll was not found under C:\cuda\bin"
+            }
+          }
+
+          Compress-Archive -Path "dist\*" -DestinationPath "transcribe-win-x64-cuda13.4.3.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: transcribe-win-x64-cuda13.4.3
+          path: transcribe-win-x64-cuda13.4.3.zip
+          if-no-files-found: error
