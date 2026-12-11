@@ -65,12 +65,10 @@ jobs:
 
           cmake -S "$SRC_DIR" -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/build/bin" \
             -DCMAKE_BUILD_RPATH='$ORIGIN' \
-            -DTRANSCRIBE_BUILD_SHARED=ON \
-            -DTRANSCRIBE_GGML_BACKEND_DL=ON \
+            -DTRANSCRIBE_BUILD_SHARED=OFF \
+            -DTRANSCRIBE_GGML_BACKEND_DL=OFF \
             -DGGML_NATIVE=OFF \
-            -DGGML_CPU_ALL_VARIANTS=ON \
             -DTRANSCRIBE_CUDA=ON \
             -DCUDAToolkit_ROOT="${CUDA_DIR}" \
             -DCMAKE_CUDA_COMPILER="${CUDA_DIR}/bin/nvcc" \
@@ -264,10 +262,9 @@ jobs:
 
           cmake -S $srcDir -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DTRANSCRIBE_BUILD_SHARED=ON `
-            -DTRANSCRIBE_GGML_BACKEND_DL=ON `
+            -DTRANSCRIBE_BUILD_SHARED=OFF `
+            -DTRANSCRIBE_GGML_BACKEND_DL=OFF `
             -DGGML_NATIVE=OFF `
-            -DGGML_CPU_ALL_VARIANTS=ON `
             -DTRANSCRIBE_CUDA=ON `
             -DCUDAToolkit_ROOT="$env:CUDA_ROOT" `
             -DCMAKE_CUDA_COMPILER="$env:NVCC_PATH" `
