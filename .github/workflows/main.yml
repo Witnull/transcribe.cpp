@@ -65,9 +65,11 @@ jobs:
 
           cmake -S "$SRC_DIR" -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/build/bin" \
+            -DCMAKE_BUILD_RPATH='$ORIGIN' \
+            -DTRANSCRIBE_BUILD_SHARED=ON \
+            -DTRANSCRIBE_GGML_BACKEND_DL=ON \
             -DGGML_NATIVE=OFF \
-            -DGGML_BACKEND_DL=ON \
             -DGGML_CPU_ALL_VARIANTS=ON \
             -DTRANSCRIBE_CUDA=ON \
             -DCUDAToolkit_ROOT="${CUDA_DIR}" \
@@ -84,9 +86,6 @@ jobs:
         run: |
           mkdir -p dist
           cp -a build/bin/* dist/
-          if [ -d "build/lib" ]; then
-            cp -a build/lib/*.so* dist/ 2>/dev/null || true
-          fi
 
           CUDA_LIB="${CUDA_DIR}/targets/x86_64-linux/lib"
           [ -d "$CUDA_LIB" ] || CUDA_LIB="${CUDA_DIR}/lib64"
@@ -265,9 +264,9 @@ jobs:
 
           cmake -S $srcDir -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DBUILD_SHARED_LIBS=ON `
+            -DTRANSCRIBE_BUILD_SHARED=ON `
+            -DTRANSCRIBE_GGML_BACKEND_DL=ON `
             -DGGML_NATIVE=OFF `
-            -DGGML_BACKEND_DL=ON `
             -DGGML_CPU_ALL_VARIANTS=ON `
             -DTRANSCRIBE_CUDA=ON `
             -DCUDAToolkit_ROOT="$env:CUDA_ROOT" `
